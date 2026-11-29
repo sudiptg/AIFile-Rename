@@ -1,4 +1,4 @@
-"""Auto-Rename Bot - entrypoint (v3.1).
+"""Auto-Rename Bot - entrypoint (v3.2).
 
 Handlers, the processing pipeline (download -> rename / wipe old metadata / remux -> upload with thumbnail + HD cover)
 and the startup / shutdown logic live here. Panels are in ``ui.py``, the engine is in ``tools.py`` / ``namer.py``.
@@ -31,8 +31,9 @@ import namer
 import tools
 import ui
 from database import db
-from tasks import BATCHES, TASKS, Batch, Task, TaskCancelled, UserError, limiter, queue_position
-from utils import COLOR_MODE, btn, esc, kb
+from tasks import (BATCHES, TASKS, Batch, Task, TaskCancelled, UserError, estimate_need, find_batch, find_task,
+                   limiter, queue_position)
+from utils import COLOR_MODE, btn, esc, kb, shorten
 from webserver import keep_alive_loop, start_web_server
 
 config.validate()
@@ -96,20 +97,22 @@ def is_group(message) -> bool:
 
 
 def can_use(message) -> bool:
+    """Private chat: authorised users (everybody when the bot is public). Groups: only ACTIVATED groups
+    (or owner / admins / authorised users) - a public bot never answers in a random group."""
     user = message.from_user
-    if not user:
+    if not user or (db.is_banned(user.id) and not db.is_admin(user.id)):
         return False
-    if db.is_authorized(user.id):
+    if db.is_privileged(user.id):
         return True
     if is_group(message):
         info = db.chat_info(message.chat.id)
         return bool(info and info.get("members", True))
-    return False
+    return db.is_authorized(user.id)
 
 
 def settings_uid_for(message, uid: int) -> int:
-    """Group members who are not authorised use the settings of the admin who activated the group."""
-    if is_group(message) and not db.is_authorized(uid):
+    """Group members who are not privileged use the settings of the admin who activated the group."""
+    if is_group(message) and not db.is_privileged(uid):
         info = db.chat_info(message.chat.id)
         if info and info.get("by"):
             return int(info["by"])
@@ -132,6 +135,10 @@ def guarded(func):
     async def wrapper(client, message):
         user = message.from_user
         if not user:
+            return
+        if db.is_banned(user.id) and not db.is_admin(user.id):
+            if message.command and message.command[0] == "start":
+                await message.reply("🚫 <b>You are blocked from using this bot.</b>")
             return
         if not db.is_authorized(user.id):
             if message.command and message.command[0] == "start":
@@ -185,7 +192,7 @@ def _arg_id(message):
 @app.on_message(filters.command("start") & filters.private)
 @guarded
 async def start_cmd(client, message):
-    text, markup = ui.start_panel(ui.role_of(message.from_user.id))
+    text, markup = ui.start_panel(ui.role_of(message.from_user.id), message.from_user.first_name or "")
     try:
         await message.reply_photo(photo=config.WELCOME_PIC, caption=text, reply_markup=markup)
     except Exception:
@@ -195,7 +202,21 @@ async def start_cmd(client, message):
 @app.on_message(filters.command("help") & (filters.private | filters.group))
 @group_ok
 async def help_cmd(client, message):
-    text, markup = ui.help_panel()
+    text, markup = ui.help_panel(ui.role_of(message.from_user.id))
+    await message.reply(text, reply_markup=markup)
+
+
+@app.on_message(filters.command("about") & (filters.private | filters.group))
+@group_ok
+async def about_cmd(client, message):
+    text, markup = ui.about_panel()
+    await message.reply(text, reply_markup=markup)
+
+
+@app.on_message(filters.command("support") & filters.private)
+@guarded
+async def support_cmd(client, message):
+    text, markup = ui.support_panel()
     await message.reply(text, reply_markup=markup)
 
 
@@ -259,6 +280,28 @@ async def cancel_cmd(client, message):
     await message.reply("Usage: <code>/cancel [id|all]</code>\n\n" + text, reply_markup=markup)
 
 
+@app.on_message(filters.regex(r"(?i)^/cancel_[0-9a-z]+(@\w+)?\s*$") & (filters.private | filters.group))
+@group_ok
+async def cancel_link_cmd(client, message):
+    """The ``/cancel_<token>`` link printed on every progress card (tap it to cancel that file / batch)."""
+    uid = message.from_user.id
+    raw = message.text.strip().split("@")[0][len("/cancel_"):]
+    admin = db.is_admin(uid)
+    if len(raw) == 13 and raw[0].lower() == "b":      # /cancel_b<token> = a whole batch
+        batch = find_batch(raw[1:])
+        if not batch or (batch.user_id != uid and not admin):
+            return await message.reply("⚠️ <b>Batch not found or already finished.</b>")
+        batch.cancel()
+        await limiter.wake()
+        return await message.reply(f"🛑 <b>Cancelling batch</b> <code>#{batch.batch_id}</code>...")
+    task = find_task(raw)
+    if not task or (task.user_id != uid and not admin):
+        return await message.reply("⚠️ <b>File not found or already finished.</b>")
+    task.cancel()
+    await limiter.wake()
+    await message.reply(f"🛑 <b>Cancelling</b> <code>{esc(shorten(task.name, 40))}</code>...")
+
+
 @app.on_message(filters.command("thumb") & filters.private)
 @guarded
 async def thumb_cmd(client, message):
@@ -277,7 +320,7 @@ async def thumb_cmd(client, message):
 async def ping_cmd(client, message):
     started = time.time()
     reply = await message.reply("🏓 <b>Pinging...</b>")
-    await reply.edit_text(f"🏓 <b>Pong!</b> <code>{(time.time() - started) * 1000:.0f} ms</code>")
+    await reply.edit_text(ui.ping_text((time.time() - started) * 1000))
 
 
 # ---- admin + owner ------------------------------------------------------- #
@@ -293,6 +336,51 @@ async def stats_cmd(client, message):
 async def admin_cmd(client, message):
     text, markup = ui.admin_panel(db.is_owner(message.from_user.id))
     await message.reply(text, reply_markup=markup)
+
+
+@app.on_message(filters.command("mode") & filters.private)
+@admin_only
+async def mode_cmd(client, message):
+    uid = message.from_user.id
+    owner = db.is_owner(uid)
+    arg = message.command[1].lower() if len(message.command) > 1 else ""
+    prefix = ""
+    if arg in ("public", "private"):
+        if not owner:
+            return await message.reply("⛔ <b>Only the owner can change the mode.</b>")
+        db.set_public(arg == "public")
+        prefix = f"✅ <b>The bot is now {'PUBLIC - everybody can use it' if arg == 'public' else 'PRIVATE - only authorised users'}.</b>\n\n"
+    text, markup = ui.mode_panel(owner)
+    await message.reply(prefix + text, reply_markup=markup)
+
+
+@app.on_message(filters.command("ban") & filters.private)
+@admin_only
+async def ban_cmd(client, message):
+    target = _arg_id(message)
+    if target is None:
+        return await message.reply("Usage: <code>/ban user_id</code>")
+    if not db.ban(target):
+        return await message.reply("⚠️ <b>That user is an admin, or is already blocked.</b>")
+    for task in [t for t in TASKS.values() if t.user_id == target]:
+        task.cancel()
+    await limiter.wake()
+    await message.reply(f"🚫 <code>{target}</code> <b>is blocked.</b> Their running files were cancelled.")
+
+
+@app.on_message(filters.command("unban") & filters.private)
+@admin_only
+async def unban_cmd(client, message):
+    target = _arg_id(message)
+    if target is None:
+        return await message.reply("Usage: <code>/unban user_id</code>")
+    await message.reply("✅ <b>User unblocked.</b>" if db.unban(target) else "⚠️ <b>That user was not blocked.</b>")
+
+
+@app.on_message(filters.command("banned") & filters.private)
+@admin_only
+async def banned_cmd(client, message):
+    await message.reply(ui.banned_text())
 
 
 @app.on_message(filters.command("auth") & filters.private)
@@ -458,15 +546,34 @@ async def flush_collected(key) -> None:
 
 
 async def enqueue(client, items: list) -> None:
-    """Create the tasks in the final (sorted) order, show ONE panel, then start them. No limit on the count."""
+    """Create the tasks in the final (sorted) order, show ONE panel, then start them.
+
+    No limit on the count for the owner / admins / authorised users. In public mode one stranger may queue
+    ``PUBLIC_MAX_FILES`` files (the rest are politely declined) and run ``PUBLIC_USER_PARALLEL`` at once.
+    """
     if not items:
         return
+    first = items[0]
+    privileged = db.is_privileged(first.uid)
+    notice = ""
+    if not privileged:
+        room = config.PUBLIC_MAX_FILES - sum(1 for t in TASKS.values() if t.user_id == first.uid)
+        if room <= 0:
+            await first.message.reply(f"⏳ <b>Your queue is full</b> ({config.PUBLIC_MAX_FILES} files). "
+                                      "Please wait until some files are finished.")
+            return
+        if len(items) > room:
+            notice = f"⚠️ <b>Only the first {room} files were accepted</b> (limit: {config.PUBLIC_MAX_FILES} in the queue)."
+            items = items[:room]
     tasks = []
     for item in items:
         item.new_name = plan_name(item)
         task = Task(user_id=item.uid, chat_id=item.chat_id, name=item.new_name,
                     source="url" if item.url else "telegram", client=client, settings_uid=item.suid,
-                    chips=make_chips(item.name, item.suid))
+                    chips=make_chips(item.name, item.suid), privileged=privileged,
+                    ordered_upload=db.settings(item.suid)["upload_order"] == "ordered")
+        if not item.url:  # the temp space this file may need: used by the disk guard of "ALL at once"
+            task.need_bytes = estimate_need(getattr(item.media, "file_size", 0) or 0)
         TASKS[task.task_id] = task
         item.task = task
         tasks.append(task)
@@ -489,6 +596,11 @@ async def enqueue(client, items: list) -> None:
                 tools.queued_text(task, queue_position(task)), reply_markup=tools.cancel_markup(task))
         except Exception as exc:
             log.warning("Could not send the status message: %s", exc)
+    if notice:
+        try:
+            await first.message.reply(notice)
+        except Exception:
+            pass
 
     for item in items:  # spawn in sorted order - the limiter also enforces it by sequence number
         spawn(run_task(item))
@@ -565,22 +677,37 @@ async def manual_cancel(client, uid: int) -> None:
 
 
 # ---- incoming messages ---------------------------------------------------- #
+async def leech_links(client, message, text: str) -> bool:
+    """Leech every link found in ``text`` (one batch, one panel). Returns False when there is no link."""
+    links = tools.parse_links(text)
+    if not links:
+        return False
+    uid = message.from_user.id
+    items = []
+    for url, custom in links:
+        guessed = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "downloaded_video.mp4"
+        items.append(make_item(client, message, uid, message, guessed, url=url, custom=custom))
+    items.sort(key=lambda it: namer.sort_key(it.name, it.arrival))
+    await enqueue(client, items)
+    return True
+
+
 @app.on_message(filters.command(["l", "leech"]) & filters.private)
 @guarded
 async def leech_cmd(client, message):
     parts = message.text.split(None, 1)
-    if len(parts) < 2:
-        return await message.reply(
-            "⚠️ <b>Usage:</b> <code>/l [direct link]</code>\n"
-            "<i>Custom name:</i> <code>/l [link] | My New Name</code>"
+    source = parts[1] if len(parts) > 1 else ""
+    if not tools.parse_links(source) and message.reply_to_message:  # /l as a reply to a message full of links
+        source = message.reply_to_message.text or message.reply_to_message.caption or ""
+    if not await leech_links(client, message, source):
+        await message.reply(
+            "🔗 <b>Turbo Leech</b>\n"
+            "<blockquote><code>/l link</code>\n"
+            "<code>/l link | My New Name</code>\n\n"
+            "📦 <b>Many links at once</b> - one per line:\n"
+            "<code>/l https://site/ep1.mkv\nhttps://site/ep2.mkv | Episode 2</code>\n\n"
+            "You can also paste the links without any command. 16 connections per file.</blockquote>"
         )
-    link, _, custom = parts[1].partition("|")
-    link, custom = link.strip(), custom.strip()
-    if not tools.is_url(link):
-        return await message.reply("⚠️ <b>Please send a valid http(s) / ftp direct link.</b>")
-    guessed = link.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "downloaded_video.mp4"
-    item = make_item(client, message, message.from_user.id, message, guessed, url=link, custom=custom or None)
-    await enqueue(client, [item])
 
 
 @app.on_message(filters.command("rename") & (filters.private | filters.group))
@@ -681,6 +808,7 @@ async def run_task(item: Item) -> None:
             real_name, size = await tools.get_url_info(item.url)
             original_name = real_name or original_name
             item.new_name = plan_name(item, original_name)
+            task.need_bytes = estimate_need(size)
         if size and size > config.MAX_FILE_SIZE:
             raise UserError(f"File is too large ({size / 1e9:.2f} GB). Limit: {config.MAX_FILE_SIZE / 1e9:.2f} GB.")
 
@@ -788,6 +916,9 @@ async def run_task(item: Item) -> None:
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if task.cancelled:  # an error that is only a side effect of the user's cancel (e.g. an aborted transfer)
+            await tools.finish_task(task, "cancelled", single_text="❌ <b>Task cancelled by user.</b>")
+            return
         outcome = False
         log.exception("Task #%s crashed", task.task_id)
         reason = f"{type(exc).__name__}: {str(exc)[:120]}"
@@ -827,6 +958,8 @@ async def text_input(client, message):
         return
 
     if not state or state["expires"] < time.time():
+        if tools.only_links(message.text or ""):   # a message that is only links = leech them (no /l needed)
+            await leech_links(client, message, message.text)
         return
     value, action = message.text.strip(), state["action"]
     clear = value.lower() in ("-", "clear")
@@ -915,6 +1048,8 @@ async def on_callback(client, cq):
     data = cq.data or ""
     ns = data.split(":")[0]
     # Cancel buttons also work for group members (they may only cancel THEIR OWN files)
+    if db.is_banned(uid) and not db.is_admin(uid):
+        return await cq.answer("🚫 You are blocked from using this bot.", show_alert=True)
     if not db.is_authorized(uid) and ns not in ("t", "b"):
         return await cq.answer("⛔ This bot is private.", show_alert=True)
     if ns not in ("t", "b", "man"):
@@ -954,7 +1089,11 @@ async def route_callback(client, cq, uid, parts):
         if action in panels:
             text, markup = panels[action](uid)
         elif action == "help":
-            text, markup = ui.help_panel()
+            text, markup = ui.help_panel(ui.role_of(uid))
+        elif action == "about":
+            text, markup = ui.about_panel()
+        elif action == "support":
+            text, markup = ui.support_panel()
         elif action == "queue":
             text, markup = ui.queue_panel(uid, admin)
         elif action == "admin" and admin:
@@ -988,6 +1127,12 @@ async def route_callback(client, cq, uid, parts):
             await edit(cq, ui.rename_usage(uid) if arg == "rename" else ui.settings_main(uid))
             return ("Manual: the bot asks the name of every file." if st["rename_mode"] == "manual"
                     else "Auto: the format from /autorename is used.", False)
+        elif action == "uorder":
+            st["upload_order"] = "fast" if st["upload_order"] == "ordered" else "ordered"
+            db.touch()
+            await edit(cq, ui.settings_main(uid))
+            return ("Ordered: files upload strictly in episode order." if st["upload_order"] == "ordered"
+                    else "Fast: every file uploads as soon as it is ready.", False)
         elif action == "wipe":
             st["wipe_meta"] = not st["wipe_meta"]
             db.touch()
@@ -1097,6 +1242,20 @@ async def route_callback(client, cq, uid, parts):
             await edit(cq, ui.confirm_panel("Clear every saved metadata value?", "m:reset:yes", "m:open"))
         return None
 
+    if ns == "t" and action == "refresh":
+        task = TASKS.get(arg)
+        if not task or (task.user_id != uid and not admin):
+            return ("File not found or already finished.", True)
+        await tools.refresh_task(task)
+        return ("Refreshed ✅", False)
+
+    if ns == "b" and action == "refresh":
+        batch = BATCHES.get(arg)
+        if not batch or (batch.user_id != uid and not admin):
+            return ("Batch not found or already finished.", True)
+        await tools.refresh_batch(batch)
+        return ("Refreshed ✅", False)
+
     if ns == "t" and action == "cancel":
         task = TASKS.get(arg)
         if not task or (task.user_id != uid and not admin):
@@ -1127,11 +1286,22 @@ async def route_callback(client, cq, uid, parts):
             await edit(cq, ui.admin_panel(owner))
         elif action == "stats":
             await edit(cq, ui.stats_panel())
-        elif action == "conc" and arg.isdigit() and 1 <= int(arg) <= config.MAX_PARALLEL:
-            await limiter.set_limit(int(arg))
+        elif action == "conc" and arg.isdigit() and (int(arg) == 0 or 1 <= int(arg) <= config.MAX_PARALLEL):
+            await limiter.set_limit(int(arg))   # 0 = ALL files at once
             db.data["global"]["max_tasks"] = int(arg)
+            db.data["global"]["parallel_chosen"] = True
             db.touch()
             await edit(cq, ui.admin_panel(owner))
+            return ("All files will run at once." if int(arg) == 0 else f"{arg} file(s) at a time.", False)
+        elif action == "mode" and owner:
+            if arg == "toggle":
+                db.set_public(not db.is_public())
+                await limiter.wake()
+                await edit(cq, ui.admin_panel(owner))
+                return (f"Mode: {'PUBLIC' if db.is_public() else 'PRIVATE'}", False)
+            await edit(cq, ui.mode_panel(owner))
+        elif action == "banned":
+            await edit(cq, (ui.banned_text(), kb([[btn("🔙 Back", "a:main"), btn("❌ Close", "x:close", "danger")]])))
         elif action == "groups":
             await edit(cq, ui.groups_panel())
         elif action == "gm" and arg.lstrip("-").isdigit():
@@ -1165,7 +1335,7 @@ COMMANDS = [
     ("start", "Start the bot"), ("autorename", "Set the rename format"), ("rename", "Rename a file by hand"),
     ("settings", "Open settings"), ("metadata", "Metadata engine"), ("l", "Leech a direct link"),
     ("queue", "Running files"), ("cancel", "Cancel files"), ("thumb", "Show custom picture"),
-    ("help", "Full guide"), ("ping", "Check latency"),
+    ("help", "Full guide"), ("about", "About this bot"), ("ping", "Check latency"),
 ]
 
 
@@ -1186,7 +1356,10 @@ async def main() -> None:
     tools.clean_leftovers(config.DOWNLOAD_DIR)
 
     await db.connect()
-    await limiter.set_limit(db.data["global"].get("max_tasks", config.MAX_CONCURRENT_TASKS))
+    glob = db.data["global"]
+    # A number an admin picked himself is kept; otherwise the (faster) default of this version is used.
+    await limiter.set_limit(glob.get("max_tasks", config.MAX_CONCURRENT_TASKS) if glob.get("parallel_chosen")
+                            else config.MAX_CONCURRENT_TASKS)
     runner = await start_web_server()
     keep_task = None
     if config.KEEP_ALIVE:
@@ -1217,7 +1390,8 @@ async def main() -> None:
             await app.send_message(
                 config.OWNER_ID,
                 f"✅ <b>{esc(config.BOT_NAME)} is online!</b>\n<blockquote>🌐 {esc(config.PLATFORM)}\n"
-                f"💾 Database: {db.backend}\n🎨 {COLOR_MODE}\n🌄 HD cover: {'ON' if cover_ok else 'unavailable'}</blockquote>{warning}")
+                f"💾 Database: {db.backend}\n🎨 {COLOR_MODE}\n🌄 HD cover: {'ON' if cover_ok else 'unavailable'}\n"
+                f"🔓 Mode: {ui.mode_label()}   ⚙️ Parallel: {ui.parallel_label()}</blockquote>{warning}")
         except Exception as exc:
             log.info("Owner start notification skipped: %s", exc)
 
