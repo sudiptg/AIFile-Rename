@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 START_TIME = time.time()
 
 
@@ -71,16 +71,31 @@ WELCOME_PIC = os.getenv("WELCOME_PIC", "https://graph.org/file/eb42142e0573663a8
 DEFAULT_RENAME_FORMAT = os.getenv("DEFAULT_RENAME_FORMAT", "[FlyTon] {title} S{season}E{episode} {quality}")
 DEFAULT_CAPTION = "<blockquote>📁 <code>{filename}</code></blockquote>"
 NOTIFY_OWNER_ON_START = _bool("NOTIFY_OWNER_ON_START", True)
+# Links shown on the welcome buttons. Empty = the button is hidden (Support falls back to "contact the owner").
+SUPPORT_LINK = os.getenv("SUPPORT_LINK", "").strip()      # e.g. https://t.me/YourSupportGroup
+UPDATES_LINK = os.getenv("UPDATES_LINK", "").strip()      # e.g. https://t.me/YourChannel
+DONATE_LINK = os.getenv("DONATE_LINK", "").strip()        # optional
+ABOUT_TEXT = os.getenv("ABOUT_TEXT", "").strip()          # optional extra line on the About card
+
+# --------------------------------------------------------------------------- #
+# Access mode: private (only authorised users) or public (everyone). The owner switches it live with /mode.
+# --------------------------------------------------------------------------- #
+PUBLIC_MODE = _bool("PUBLIC_MODE", False)                 # start-up default; a choice made with /mode is remembered
+PUBLIC_USER_PARALLEL = max(1, _int("PUBLIC_USER_PARALLEL", 3))   # public mode: files ONE stranger may run at once
+PUBLIC_MAX_FILES = max(1, _int("PUBLIC_MAX_FILES", 25))          # public mode: files ONE stranger may have in the queue
 
 # --------------------------------------------------------------------------- #
 # Limits / performance
 # --------------------------------------------------------------------------- #
 MAX_FILE_SIZE = _int("MAX_FILE_SIZE", 2_000_000_000)          # bots can upload up to 2 GB
-MAX_CONCURRENT_TASKS = max(1, _int("MAX_CONCURRENT_TASKS", 1))  # can be changed live from /admin
+MAX_CONCURRENT_TASKS = max(0, _int("MAX_CONCURRENT_TASKS", 5))  # files at once; 0 = ALL at once. Changeable live in /admin
 MAX_TRANSMISSIONS = _int("MAX_TRANSMISSIONS", 15)
-MAX_PARALLEL = max(1, _int("MAX_PARALLEL", 8))                  # upper limit of the "parallel tasks" buttons
+MAX_PARALLEL = max(1, _int("MAX_PARALLEL", 50))                 # upper limit of the "parallel files" buttons
+PARALLEL_CHOICES = [n for n in (1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 50) if n <= MAX_PARALLEL]
+DISK_SAFETY_BYTES = _int("DISK_SAFETY_BYTES", 1_000_000_000)   # a new file only starts when its temp space fits
 BATCH_WINDOW = 2.0   # seconds to wait for more files before a batch is sorted and started
-ARIA2_CONNECTIONS = min(16, max(1, _int("ARIA2_CONNECTIONS", 16)))
+ARIA2_CONNECTIONS = min(16, max(1, _int("ARIA2_CONNECTIONS", 16)))   # 16 is aria2's own maximum per server
+ARIA2_DISK_CACHE = os.getenv("ARIA2_DISK_CACHE", "64M")              # write cache: fewer disk writes = faster leech
 EDIT_INTERVAL = 3.0  # seconds between progress edits (protects from FloodWait)
 
 # --------------------------------------------------------------------------- #
@@ -159,6 +174,8 @@ DEFAULT_SETTINGS = {
     "keep_chapters": False, # keep chapters when wiping old metadata
     "cover": True,          # send a big HD cover on top of the normal thumbnail (videos only)
     "bare_quality": True,   # treat a lone 144/240/360/480/720/1080... as quality
+    # ---- added in v3.2 ----
+    "upload_order": "fast", # fast = every file uploads as soon as it is ready | ordered = strictly in episode order
 }
 
 
