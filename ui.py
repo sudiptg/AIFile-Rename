@@ -1,6 +1,5 @@
 """Every panel (text + colourful keyboard) shown by the bot lives here."""
 import os
-import shutil
 
 import config
 import tools
@@ -33,66 +32,191 @@ def role_of(uid) -> str:
     return "admin" if db.is_admin(uid) else "user"
 
 
+ROLE_LABELS = {"owner": "👑 Owner", "admin": "👮 Admin", "user": "👤 User"}
+
+
+def mode_label() -> str:
+    return "🌐 Public" if db.is_public() else "🔒 Private"
+
+
+def parallel_label(value: int = None) -> str:
+    value = limiter.limit if value is None else value
+    return "ALL at once" if value == 0 else str(value)
+
+
+def _link_buttons(include_support: bool = True) -> list:
+    """Support / Updates / Donate buttons that open a link (hidden when the link is not configured)."""
+    rows = []
+    first = []
+    if include_support and config.SUPPORT_LINK:
+        first.append(btn("💬 Support", style="success", url=config.SUPPORT_LINK))
+    if config.UPDATES_LINK:
+        first.append(btn("📢 Updates", style="danger", url=config.UPDATES_LINK))
+    if first:
+        rows.append(first)
+    if config.DONATE_LINK:
+        rows.append([btn("💖 Donate", style="success", url=config.DONATE_LINK)])
+    return rows
+
+
 # --------------------------------------------------------------------------- #
 # Start / help
 # --------------------------------------------------------------------------- #
-def start_panel(role: str):
-    lines = [
-        "➜ /autorename - Set the rename format",
-        "➜ /rename - Rename one file with a name you type",
-        "➜ /l [link] - Leech a direct link",
-        "➜ /settings - Output, thumbnail, cover &amp; more",
-        "➜ /metadata - Custom metadata engine",
-        "➜ /queue - Running &amp; waiting files",
-        "➜ /help - Full guide",
-    ]
-    if role in ("owner", "admin"):
-        lines.append("➜ /admin - Admin panel · /addgroup - Use me in a group")
+def start_panel(role: str, name: str = ""):
+    """The welcome card (shown with a picture): what the bot does, the current mode and colourful buttons."""
+    hello = f"Hello, <b>{esc(shorten(name, 24))}</b>!" if name else "Hello!"
     text = (
-        f"👋 <b>Welcome to {esc(config.BOT_NAME)} Auto-Rename Bot!</b>\n\n"
-        f"<blockquote>🛠 <b>Commands</b>\n{chr(10).join(lines)}</blockquote>\n"
-        "📤 <i>Send me any number of files - they are renamed one after another, in episode order.</i>"
+        f"✨ <b>Welcome to {esc(config.BOT_NAME)}</b> ✨\n"
+        f"{hello}\n"
+        "<blockquote>⚡ The smart auto-rename bot for anime &amp; series\n"
+        "🎯 Reads <b>quality · season · episode</b> from any file name\n"
+        "🧼 Wipes the <b>old metadata</b> and writes yours\n"
+        "🌄 <b>HD cover</b> + sharp thumbnail on every video\n"
+        "📦 <b>Unlimited batches</b> - many files run together\n"
+        "🔗 <b>Turbo leech</b> - direct links at full speed</blockquote>\n"
+        f"🔓 <b>Mode:</b> {mode_label()}    {ROLE_LABELS.get(role, ROLE_LABELS['user'])}\n"
+        "📤 <i>Send me files - or paste direct links - to begin.</i>"
     )
-    last = [btn("📖 Help", "go:help")]
-    if role in ("owner", "admin"):
-        last.append(btn("🛠 Admin", "go:admin", "danger"))
+    support = btn("💬 Support", style="success", url=config.SUPPORT_LINK) if config.SUPPORT_LINK \
+        else btn("💬 Support", "go:support", "success")
     rows = [
-        [btn("⚙️ Settings", "go:settings", "primary"), btn("🏷 Metadata", "go:metadata", "primary")],
-        [btn("✏️ Rename Format", "go:rename", "success"), btn("📋 Queue", "go:queue", "primary")],
-        last,
-        [btn("❌ Close", "x:close", "danger")],
+        [btn("⚙️ Settings", "go:settings", "primary"), btn("📖 Help", "go:help", "success")],
+        [btn("ℹ️ About", "go:about", "primary"), support],
     ]
+    rows += _link_buttons(include_support=False)
+    rows.append([btn("🏷 Metadata", "go:metadata", "primary"), btn("✏️ Rename Format", "go:rename", "success")])
+    last = [btn("📋 Queue", "go:queue", "primary")]
+    if role in ("owner", "admin"):
+        last.append(btn("🛠 Admin Panel", "go:admin", "danger"))
+    rows.append(last)
+    rows.append([btn("❌ Close", "x:close", "danger")])
     return text, kb(rows)
 
 
-def help_panel():
+def help_panel(role: str = "user"):
     text = (
-        "📖 <b>How it works</b>\n"
-        "<blockquote>1. Set a format with /autorename\n"
-        "2. Send files (as many as you like) or use <code>/l link</code>\n"
-        "3. The bot downloads, renames, <b>wipes the old metadata</b>, writes yours and uploads them back - "
-        "in episode order, with ONE progress panel.</blockquote>\n"
-        "<b>Understood automatically</b>\n"
+        "📖 <b>Help &amp; Guide</b>\n"
+        "<blockquote><b>How it works</b>\n"
+        "1️⃣ Set a format with /autorename\n"
+        "2️⃣ Send files (as many as you like) or paste direct links\n"
+        "3️⃣ I download, rename, <b>wipe the old metadata</b>, write yours and upload - all files together, "
+        "with <b>ONE</b> live panel.</blockquote>\n"
+        "<b>🧠 Understood automatically</b>\n"
         "<blockquote>🎞 <b>Quality:</b> <code>1080p</code> <code>q144</code> <code>720</code> <code>1920x1080</code> "
         "<code>[480]</code> <code>4k</code> <code>FHD</code>\n"
         "📺 <b>Episode:</b> <code>E05</code> <code>Ep 7</code> <code>episode_1</code> <code>- 12</code> <code>2x08</code>\n"
         "🍿 <b>Season:</b> <code>S02</code> <code>season 1</code> <code>season_2_</code> <code>2nd season</code></blockquote>\n"
-        "<b>Format variables</b>\n"
-        "<blockquote><code>{title}</code> <code>{season}</code> <code>{episode}</code> <code>{quality}</code>\n"
-        "<code>{year}</code> <code>{codec}</code> <code>{original}</code></blockquote>\n"
-        "<b>Manual rename</b>\n"
-        "<blockquote>• <code>/rename New Name</code> as a reply to a file\n"
-        "• Settings ▸ <b>Rename mode: Manual</b> - the bot asks the name of every file\n"
-        "• <code>/l link | My New Name</code> - leech with a custom name</blockquote>\n"
-        "<b>Picture</b>\n"
-        "<blockquote>• Send a photo <b>as a File</b> to set a custom thumbnail (best quality)\n"
-        "• A 320px thumbnail + a big <b>HD cover</b> are added to every video</blockquote>\n"
-        "<b>Groups &amp; admins</b>\n"
-        "<blockquote>• An admin adds me to a group and sends /addgroup there\n"
-        "• The owner gives admin rights with <code>/addadmin id</code>\n"
-        "• /cancel [id|all] - cancel files</blockquote>"
+        "<b>🛠 Commands</b>\n"
+        "<blockquote>/autorename - rename format\n"
+        "/rename - rename one file by hand (reply to it)\n"
+        "/l - leech links (many at once, one per line)\n"
+        "/settings - output, thumbnail, cover, upload order\n"
+        "/metadata - your metadata tags\n"
+        "/thumb - your custom picture\n"
+        "/queue - running &amp; waiting files\n"
+        "/cancel - cancel files · or tap the <code>/cancel_...</code> link on a card\n"
+        "/about · /ping</blockquote>\n"
+        "<b>🔗 Turbo leech</b>\n"
+        "<blockquote>• <code>/l link</code> or just paste links (one per line)\n"
+        "• <code>link | My New Name</code> - custom name\n"
+        "• 16 connections per file; slower servers are retried automatically</blockquote>\n"
+        "<b>📦 Batches</b>\n"
+        "<blockquote>• No limit on the number of files\n"
+        "• They are sorted by episode and run together\n"
+        "• Settings ▸ <b>Upload order</b>: Fast (as ready) or Ordered (episode order)</blockquote>"
     )
-    return text, kb([[btn("⚙️ Settings", "go:settings", "primary"), btn("❌ Close", "x:close", "danger")]])
+    if role in ("owner", "admin"):
+        text += (
+            "\n<b>👮 Admin tools</b>\n"
+            "<blockquote>/admin · /stats · /auth · /unauth · /addgroup · /removegroup\n"
+            "/ban · /unban · /banned" + ("\n/mode · /addadmin · /removeadmin · /restart" if role == "owner" else "") +
+            "</blockquote>"
+        )
+    rows = [[btn("⚙️ Settings", "go:settings", "primary"), btn("ℹ️ About", "go:about", "success")]]
+    rows += _link_buttons()
+    rows.append([btn("❌ Close", "x:close", "danger")])
+    return text, kb(rows)
+
+
+def about_panel():
+    parallel = parallel_label()
+    lines = [
+        f"🔖 <b>Version:</b> v{config.VERSION}",
+        f"⏱ <b>Uptime:</b> {uptime()}",
+        f"🔓 <b>Mode:</b> {mode_label()}",
+        f"⚙️ <b>Parallel files:</b> {parallel}",
+        f"🌐 <b>Host:</b> {esc(config.PLATFORM)}",
+        f"🎨 <b>Buttons:</b> {'native colours' if 'native' in COLOR_MODE else 'emoji colours'}",
+    ]
+    text = (
+        f"ℹ️ <b>About {esc(config.BOT_NAME)}</b>\n"
+        f"<blockquote>{chr(10).join(lines)}</blockquote>\n"
+        "<b>✨ Features</b>\n"
+        "<blockquote>• Smart quality / season / episode reader\n"
+        "• Auto &amp; manual rename • Old-metadata wipe\n"
+        "• 320px thumbnail + HD cover • Original audio kept (no re-encode)\n"
+        "• Unlimited batches • Turbo leech (aria2)\n"
+        "• Admins, groups, public / private mode</blockquote>"
+    )
+    if config.ABOUT_TEXT:
+        text += f"\n<i>{esc(config.ABOUT_TEXT)}</i>"
+    rows = _link_buttons()
+    rows.append([btn("📖 Help", "go:help", "primary"), btn("❌ Close", "x:close", "danger")])
+    return text, kb(rows)
+
+
+def support_panel():
+    owner_link = f'<a href="tg://user?id={config.OWNER_ID}">the owner</a>'
+    if config.SUPPORT_LINK:
+        body = "Tap <b>Support</b> below and ask your question - we reply as soon as we can."
+    else:
+        body = f"Message {owner_link} and describe your problem. Send the file name and what you expected."
+    text = (
+        "💬 <b>Support</b>\n"
+        f"<blockquote>{body}</blockquote>\n"
+        "<i>Tip: /help explains every command, and /about shows the bot version.</i>"
+    )
+    rows = _link_buttons()
+    rows.append([btn("📖 Help", "go:help", "primary"), btn("❌ Close", "x:close", "danger")])
+    return text, kb(rows)
+
+
+def mode_panel(is_owner: bool):
+    public = db.is_public()
+    text = (
+        "🔓 <b>Bot Mode</b>\n"
+        f"<blockquote><b>Now:</b> {mode_label()}</blockquote>\n"
+        "<b>🔒 Private</b> - only you, admins and users you add with /auth can use the bot.\n"
+        "<b>🌐 Public</b> - everybody can use it. To protect your server, one stranger may run at most "
+        f"<b>{config.PUBLIC_USER_PARALLEL}</b> files at a time and queue <b>{config.PUBLIC_MAX_FILES}</b>. "
+        "You can block a user with /ban.\n"
+        "<i>Owner, admins and /auth users are never limited.</i>"
+    )
+    rows = []
+    if is_owner:
+        label = "🔒 Switch to Private" if public else "🌐 Switch to Public"
+        rows.append([btn(label, "a:mode:toggle", "danger" if public else "success")])
+    rows.append([btn("🛠 Admin", "a:main", "primary"), btn("❌ Close", "x:close", "danger")])
+    return text, kb(rows)
+
+
+def ping_text(milliseconds: float) -> str:
+    quality = "🟢 Excellent" if milliseconds < 300 else ("🟡 Good" if milliseconds < 800 else "🔴 Slow")
+    return (
+        "🏓 <b>Pong!</b>\n"
+        f"┃⚡ Latency: <code>{milliseconds:.0f} ms</code>  {quality}\n"
+        f"┃⏱ Uptime: {uptime()}\n"
+        f"└🏃 Active files: {len(TASKS)}"
+    )
+
+
+def banned_text() -> str:
+    users = db.ban_list()
+    if not users:
+        return "🚫 <b>Banned users</b>\n<blockquote>Nobody is banned.</blockquote>\n<code>/ban user_id</code> · <code>/unban user_id</code>"
+    shown = "\n".join(f"• <code>{u}</code>" for u in users[:50])
+    more = f"\n<i>... and {len(users) - 50} more</i>" if len(users) > 50 else ""
+    return f"🚫 <b>Banned users</b> ({len(users)})\n<blockquote>{shown}{more}</blockquote>\n<code>/unban user_id</code>"
 
 
 def prompt_panel(title: str, hint: str, cancel_target: str):
@@ -151,6 +275,7 @@ def settings_main(uid):
     audio_label = config.AUDIO_LANGUAGES.get(st["audio"], ("All tracks",))[0]
     mode_label = "Video" if st["mode"] == "video" else "Document"
     rmode = "Manual" if st["rename_mode"] == "manual" else "Auto"
+    order_label = "Ordered (episode order)" if st["upload_order"] == "ordered" else "Fast (as soon as ready)"
     custom = " + custom" if user["thumb_file_id"] else ""
     text = (
         "⚙️ <b>Settings</b>\n"
@@ -160,6 +285,7 @@ def settings_main(uid):
         f"🎵 <b>Audio:</b> {audio_label}   📝 <b>Subtitles:</b> {sub_label}\n"
         f"🖼 <b>Thumbnail:</b> {THUMB_LABELS[st['thumb_mode']]}{custom}   🌄 <b>HD cover:</b> {cover_label}\n"
         f"🏷 <b>Metadata:</b> {'ON' if st['meta_enabled'] else 'OFF'}   🧼 <b>Wipe old:</b> {wipe_label}\n"
+        f"⏱ <b>Upload order:</b> {order_label}\n"
         f"✏️ <b>Format:</b> <code>{esc(shorten(_fmt(uid), 60))}</code>"
     )
     rows = [
@@ -167,7 +293,9 @@ def settings_main(uid):
         [btn(f"✏️ Rename: {rmode}", "s:rmode", "primary"), btn(f"🧼 Wipe old meta: {wipe_label}", "s:wipe", wipe_style)],
         [btn(f"🎵 Audio: {audio_label}", "s:audio", "primary"), btn(f"📝 Subs: {sub_label}", "s:sub", sub_style)],
         [btn("🖼 Thumbnail", "s:thumb", "primary"), btn(f"🌄 HD Cover: {cover_label}", "s:cover", cover_style)],
-        [btn("💬 Caption", "s:cap", "primary"), btn("✏️ Rename Format", "s:fmt", "success")],
+        [btn(f"⏱ Upload: {'Ordered' if st['upload_order'] == 'ordered' else 'Fast'}", "s:uorder", "primary"),
+         btn("💬 Caption", "s:cap", "primary")],
+        [btn("✏️ Rename Format", "s:fmt", "success")],
         [btn("🏷 Metadata", "m:open", "success"), btn("🧰 Advanced", "s:adv", "primary")],
         [btn("♻️ Reset", "s:reset", "danger"), btn("❌ Close", "x:close", "danger")],
     ]
@@ -326,19 +454,21 @@ def queue_panel(uid, is_admin: bool):
     tasks = sorted((t for t in TASKS.values() if t.batch is None and (is_admin or t.user_id == uid)), key=lambda t: t.seq)
     batches = sorted((b for b in BATCHES.values() if not b.finished and (is_admin or b.user_id == uid)), key=lambda b: b.seq)
     if not tasks and not batches:
-        return "📋 <b>Queue</b>\n<blockquote>No active files right now.</blockquote>", kb(
+        return "📋 <b>Queue</b>\n<blockquote>No active files right now. Send me some files!</blockquote>", kb(
             [[btn("🔄 Refresh", "q:refresh", "primary"), btn("❌ Close", "x:close", "danger")]]
         )
     lines, rows = [], []
     for batch in batches[:5]:
         finished = sum(1 for t in batch.tasks if t.result)
-        lines.append(f"📦 <b>Batch #{batch.batch_id}</b> - {finished}/{batch.total} done, {batch.waiting()} waiting")
+        lines.append(f"📦 <b>Batch #{batch.batch_id}</b> - {finished}/{batch.total} done · "
+                     f"{len(batch.running())} running · {batch.waiting()} waiting\n└ /cancel_b{batch.token}")
         rows.append([btn(f"🛑 Cancel batch #{batch.batch_id}", f"b:cancel:{batch.batch_id}", "danger")])
     for t in tasks[:10]:
-        lines.append(f"<code>#{t.task_id}</code> {STATE_LABELS.get(t.state, t.state)} - <code>{esc(shorten(t.name, 28))}</code>")
+        lines.append(f"{STATE_LABELS.get(t.state, t.state)} <code>#{t.task_id}</code> "
+                     f"<b>{esc(shorten(t.name, 30))}</b>\n└ /cancel_{t.token}")
     for t in tasks[:6]:
         rows.append([btn(f"❌ Cancel #{t.task_id}", f"t:cancel:{t.task_id}", "danger")])
-    text = f"📋 <b>Queue</b> ({len(TASKS)} files)\n<blockquote>{chr(10).join(lines)}</blockquote>"
+    text = f"📋 <b>Queue</b> ({len(TASKS)} files)\n" + "\n".join(lines)
     rows.append([btn("🔄 Refresh", "q:refresh", "primary"), btn("🛑 Cancel All", "q:all", "danger")])
     rows.append([btn("❌ Close", "x:close", "danger")])
     return text, kb(rows)
@@ -347,23 +477,29 @@ def queue_panel(uid, is_admin: bool):
 def admin_panel(is_owner: bool):
     users = len(db.data["users"])
     auth = db.auth_list()
+    banned = len(db.ban_list())
     text = (
         "🛠 <b>Admin Panel</b>\n"
-        f"<blockquote>👥 <b>Users:</b> {users}   🔐 <b>Authorized:</b> {len(auth) + len(config.AUTH_USERS)}\n"
+        f"<blockquote>🔓 <b>Mode:</b> {mode_label()}\n"
+        f"👥 <b>Users:</b> {users}   🔐 <b>Authorized:</b> {len(auth) + len(config.AUTH_USERS)}   🚫 <b>Banned:</b> {banned}\n"
         f"👮 <b>Admins:</b> {len(db.admin_list()) + len(config.ADMIN_USERS)}   💬 <b>Groups:</b> {len(db.chat_list())}\n"
-        f"⚙️ <b>Parallel files:</b> {limiter.limit}   🏃 <b>Running:</b> {limiter.active}\n"
+        f"⚙️ <b>Parallel files:</b> {parallel_label()}   🏃 <b>Running:</b> {limiter.active}\n"
         f"💾 <b>Database:</b> {_db_label()}   🌐 <b>Host:</b> {esc(config.PLATFORM)}</blockquote>\n"
-        "<i>Tap a number to change how many files run at the same time (the rest wait in the queue - there is no limit "
-        "on how many you can send).</i>\n"
-        "<code>/auth id</code> · <code>/unauth id</code> · <code>/addgroup</code>"
+        "<i>Tap a number to choose how many files run at the same time. <b>ALL</b> starts every file together - "
+        "the bot still checks the free disk space first. There is no limit on how many files you can send.</i>\n"
+        "<code>/auth id</code> · <code>/unauth id</code> · <code>/ban id</code> · <code>/unban id</code> · <code>/addgroup</code>"
         + (" · <code>/addadmin id</code>" if is_owner else "")
     )
-    numbers = [
-        btn(f"✅ {n}" if limiter.limit == n else str(n), f"a:conc:{n}", "success" if limiter.limit == n else "primary")
-        for n in range(1, config.MAX_PARALLEL + 1)
-    ]
+    current = limiter.limit
+    choices = [n for n in config.PARALLEL_CHOICES]
+    numbers = [btn(f"✅ {n}" if current == n else str(n), f"a:conc:{n}", "success" if current == n else "primary") for n in choices]
     rows = [numbers[i:i + 4] for i in range(0, len(numbers), 4)]
+    rows.append([btn("✅ ♾ ALL at once" if current == 0 else "♾ ALL at once", "a:conc:0", "success" if current == 0 else "danger")])
+    if is_owner:
+        mode_text = "🌐 Public ➜ tap for Private" if db.is_public() else "🔒 Private ➜ tap for Public"
+        rows.append([btn(mode_text, "a:mode:toggle", "success" if db.is_public() else "danger")])
     rows.append([btn("📊 Stats", "a:stats", "primary"), btn("💬 Groups", "a:groups", "primary")])
+    rows.append([btn("🚫 Banned", "a:banned", "primary"), btn("📋 Queue", "q:refresh", "primary")])
     if is_owner:
         rows.append([btn("👮 Admins", "a:admins", "primary"), btn("♻️ Restart", "a:restart", "danger")])
     rows.append([btn("❌ Close", "x:close", "danger")])
@@ -410,77 +546,17 @@ def group_added_text():
     )
 
 
-def _read_int(path: str):
-    try:
-        with open(path, encoding="utf-8") as handle:
-            return int(handle.read().strip())
-    except (OSError, ValueError):
-        return None
-
-
-def _stat_value(path: str, key: str) -> int:
-    try:
-        with open(path, encoding="utf-8") as handle:
-            for line in handle:
-                name, _, value = line.partition(" ")
-                if name == key:
-                    return int(value)
-    except (OSError, ValueError):
-        pass
-    return 0
-
-
-def _container_memory():
-    """Return (used, limit) bytes of THIS container (cgroup v2 / v1), or None when unlimited.
-
-    psutil would show the whole host machine, which is misleading on Render / Docker.
-    Page cache is excluded, like ``docker stats`` does.
-    """
-    layouts = (
-        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat", "inactive_file"),
-        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes",
-         "/sys/fs/cgroup/memory/memory.stat", "total_inactive_file"),
-    )
-    for limit_path, used_path, stat_path, cache_key in layouts:
-        limit, used = _read_int(limit_path), _read_int(used_path)  # "max" -> None (no limit)
-        if limit and used is not None and limit < (1 << 50):
-            return max(0, used - _stat_value(stat_path, cache_key)), limit
-    return None
-
-
-def _folder_size(folder) -> int:
-    try:
-        return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
-    except OSError:
-        return 0
-
-
 def stats_panel():
     stats = db.data["global"]["stats"]
     lines = [
-        f"⏱ <b>Uptime:</b> {uptime()}",
-        f"📦 <b>Done:</b> {stats['done']}   ❌ <b>Failed:</b> {stats['failed']}",
-        f"📤 <b>Processed:</b> {format_bytes(stats['bytes'])}",
-        f"🏃 <b>Active:</b> {len(TASKS)}   👥 <b>Users:</b> {len(db.data['users'])}",
+        f"┃⏱ Uptime: {uptime()}",
+        f"┃✅ Done: {stats['done']}   ❌ Failed: {stats['failed']}",
+        f"┃📤 Processed: {format_bytes(stats['bytes'])}",
+        f"┃👥 Users: {len(db.data['users'])}   🏃 Active: {len(TASKS)}   ⚙️ Parallel: {parallel_label()}",
+        f"┃🔓 Mode: {mode_label()}",
+        f"┃💾 Database: {_db_label()}",
+        f"└🌐 Host: {esc(config.PLATFORM)}   🔖 v{config.VERSION}   🐍 PID {os.getpid()}",
     ]
-    memory = _container_memory()
-    if memory:
-        used, limit = memory
-        lines.append(f"🧠 <b>RAM:</b> {format_bytes(used)} / {format_bytes(limit)} ({used * 100 / limit:.0f}%)")
-    else:
-        try:
-            import psutil
-
-            lines.append(f"🧠 <b>RAM:</b> {psutil.virtual_memory().percent:.0f}% (host)")
-        except Exception:
-            pass
-    lines.append(f"💽 <b>Temp files:</b> {format_bytes(_folder_size(config.DOWNLOAD_DIR))}   "
-                 f"free disk: {format_bytes(shutil.disk_usage(str(config.DOWNLOAD_DIR)).free)}")
-    lines += [
-        f"💾 <b>Database:</b> {_db_label()}",
-        f"🌐 <b>Host:</b> {esc(config.PLATFORM)}   🎨 <b>Buttons:</b> {'native' if 'native' in COLOR_MODE else 'emoji'}",
-        f"🔖 <b>Version:</b> {config.VERSION}   🐍 PID {os.getpid()}",
-    ]
-    text = f"📊 <b>Bot Stats</b>\n<blockquote>{chr(10).join(lines)}</blockquote>"
+    text = "📊 <b>Bot Statistics</b>\n" + "\n".join(lines) + "\n\n" + tools.stats_block(len(TASKS))
     return text, kb([[btn("🔄 Refresh", "a:stats", "primary"), btn("🛠 Admin", "a:main")],
                      [btn("❌ Close", "x:close", "danger")]])
