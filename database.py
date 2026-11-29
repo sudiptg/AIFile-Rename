@@ -27,6 +27,9 @@ def _default_global() -> dict:
         "admins": [],     # v3.1: friends the owner trusts with /auth, /addgroup, /stats ...
         "chats": {},      # v3.1: authorised groups  {"-100123": {"by": uid, "title": "...", "members": True}}
         "max_tasks": config.MAX_CONCURRENT_TASKS,
+        "parallel_chosen": False,  # v3.2: True once an admin picked the number of parallel files himself
+        "public": config.PUBLIC_MODE,  # v3.2: public (everyone) / private (authorised users only) - set with /mode
+        "banned": [],              # v3.2: users blocked in public mode (admins can not be banned)
         "stats": {"done": 0, "failed": 0, "bytes": 0},
     }
 
@@ -85,6 +88,8 @@ class Database:
             self.data["global"]["chats"] = {}
         if not isinstance(self.data["global"].get("admins"), list):
             self.data["global"]["admins"] = []
+        if not isinstance(self.data["global"].get("banned"), list):
+            self.data["global"]["banned"] = []
 
     @staticmethod
     def _migrate_legacy(raw: dict) -> dict:
@@ -186,9 +191,47 @@ class Database:
         return self.is_owner(uid) or uid in config.ADMIN_USERS or uid in self.data["global"]["admins"]
 
     def is_authorized(self, uid) -> bool:
+        """May this user use the bot? Admins always; banned users never; everyone else when the bot is public."""
         uid = int(uid)
-        return (self.is_admin(uid) or uid in config.AUTH_USERS
-                or uid in self.data["global"]["auth_users"])
+        if self.is_admin(uid):
+            return True
+        if self.is_banned(uid):
+            return False
+        return bool(self.is_public() or uid in config.AUTH_USERS or uid in self.data["global"]["auth_users"])
+
+    def is_privileged(self, uid) -> bool:
+        """Owner / admins / users the owner authorised by hand - not limited by the public-mode caps."""
+        uid = int(uid)
+        return self.is_admin(uid) or uid in config.AUTH_USERS or uid in self.data["global"]["auth_users"]
+
+    # ---- public / private mode ----
+    def is_public(self) -> bool:
+        return bool(self.data["global"].get("public", config.PUBLIC_MODE))
+
+    def set_public(self, value: bool) -> None:
+        self.data["global"]["public"] = bool(value)
+        self.touch()
+
+    # ---- bans (public mode) ----
+    def is_banned(self, uid) -> bool:
+        return int(uid) in self.data["global"]["banned"]
+
+    def ban(self, uid: int) -> bool:
+        if self.is_admin(uid) or uid in self.data["global"]["banned"]:
+            return False
+        self.data["global"]["banned"].append(uid)
+        self.touch()
+        return True
+
+    def unban(self, uid: int) -> bool:
+        if uid in self.data["global"]["banned"]:
+            self.data["global"]["banned"].remove(uid)
+            self.touch()
+            return True
+        return False
+
+    def ban_list(self) -> list:
+        return list(self.data["global"]["banned"])
 
     def auth_list(self) -> list:
         return list(self.data["global"]["auth_users"])
