@@ -25,8 +25,10 @@ from namer import (  # noqa: F401  (re-exported)
     KNOWN_EXTS, apply_format, build_new_name, has_variables, parse_media_info, sanitize_filename,
     sort_key, split_name,
 )
-from tasks import Task, TaskCancelled, UserError
-from utils import bar, btn, esc, format_bytes, format_time, kb, shorten
+from tasks import TASKS, Task, TaskCancelled, UserError, queue_position
+from utils import (
+    bar, bar_cells, btn, esc, format_bytes, format_eta, format_speed, format_time, kb, shorten, system_stats,
+)
 
 log = logging.getLogger("tools")
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -59,6 +61,7 @@ def clean_leftovers(root: Path) -> None:
 _ICONS = {"queued": "⏳", "downloading": "📥", "processing": "⚙️", "uploading": "📤"}
 _STEPS = (("downloading", "📥", "Download"), ("processing", "⚙️", "Process"), ("uploading", "📤", "Upload"))
 _STEP_NO = {"downloading": 1, "processing": 2, "uploading": 3}
+_STATUS = {"queued": "Queued", "downloading": "Download", "processing": "Processing", "uploading": "Upload"}
 
 
 def pipeline_line(state: str) -> str:
@@ -72,68 +75,92 @@ def pipeline_line(state: str) -> str:
 
 
 def cancel_markup(task: Task):
+    refresh = btn("🔄 Refresh", f"t:refresh:{task.task_id}", "primary")
     if task.batch is not None:
-        return kb([[btn("❌ This file", f"t:cancel:{task.task_id}", "danger"),
-                    btn("🛑 Whole batch", f"b:cancel:{task.batch.batch_id}", "danger")]])
-    return kb([[btn("❌ Cancel Task", f"t:cancel:{task.task_id}", "danger")]])
+        return kb([[refresh, btn("❌ This file", f"t:cancel:{task.task_id}", "danger")],
+                   [btn("🛑 Whole batch", f"b:cancel:{task.batch.batch_id}", "danger")]])
+    return kb([[refresh, btn("❌ Cancel", f"t:cancel:{task.task_id}", "danger")]])
 
 
 def batch_markup(batch):
-    return kb([[btn("🛑 Cancel batch", f"b:cancel:{batch.batch_id}", "danger"),
-                btn("📋 Queue", "q:refresh", "primary")]])
+    return kb([[btn("🔄 Refresh", f"b:refresh:{batch.batch_id}", "primary"),
+                btn("🛑 Cancel batch", f"b:cancel:{batch.batch_id}", "danger")],
+               [btn("📋 Queue", "q:refresh", "primary")]])
+
+
+def stats_block(task_count: int) -> str:
+    """The "Bot Stats" block under every progress card: tasks, CPU, free disk, RAM, up-time, server speeds."""
+    st = system_stats()
+    free = format_bytes(st["disk_free"]).replace(" ", "")
+    return (
+        f"⬡ <b>Bot Stats</b> (Tasks: {task_count})\n"
+        f"┃CPU: {st['cpu']:.1f}% | F: {free} [{st['disk_pct']:.1f}%]\n"
+        f"┃RAM: {st['ram']:.1f}% | UPTIME: {st['uptime']}\n"
+        f"└DL: {format_speed(st['dl'])} | UL: {format_speed(st['ul'])}"
+    )
 
 
 def queued_text(task: Task, position: int) -> str:
-    chips = f"\n🎞 <b>{esc(task.chips)}</b>" if task.chips else ""
+    chips = f"  ·  🎞 {esc(task.chips)}" if task.chips else ""
     return (
-        "⏳ <b>Added to queue</b>\n"
-        f"<code>{esc(shorten(task.name, 60))}</code>\n"
-        f"<blockquote>📍 <b>Position:</b> {position}   🆔 <code>#{task.task_id}</code>{chips}</blockquote>\n"
-        f"<blockquote>{pipeline_line('queued')}</blockquote>"
+        f"<b>{esc(shorten(task.name, 60))}</b>{chips}\n"
+        f"┃Status: Queued | Position: {position}\n"
+        f"┃{pipeline_line('queued')}\n"
+        f"└ /cancel_{task.token}\n\n"
+        f"{stats_block(len(TASKS))}"
     )
 
 
 def progress_text(task: Task, action: str, current=0, total=0, speed=0.0, note: str = "") -> str:
-    step = _STEP_NO.get(task.state)
-    head = f"{_ICONS.get(task.state, '⏳')} <b>{action}</b>"
-    if step:
-        head += f"   <i>step {step}/3</i>"
-    lines = [head, f"<code>{esc(shorten(task.name, 60))}</code>", ""]
-    body = []
+    """The progress card (same look for download and upload):
+
+        Anime Episode 1.mkv
+        ┃[■■■■■■▤□□□□□□□] 45.12%
+        ┃Processed: 27.2 MB of 60.27 MB
+        ┃Status: Download | ETA: 4s
+        ┃Speed: 11.91 MB/s | Elapsed: 5s
+        └ /cancel_<token>
+    """
+    status = _STATUS.get(task.state, "Queued")
+    elapsed = format_eta(time.time() - (task.started or task.created))
+    chips = f"  ·  🎞 {esc(task.chips)}" if task.chips else ""
+    lines = [f"<b>{esc(shorten(task.name, 60))}</b>{chips}"]
     if total > 0:
         percent = min(100.0, current * 100.0 / total)
-        lines.append(f"<code>{bar(percent, 14)}</code>  <b>{percent:.1f}%</b>")
-        lines.append("")
-        body.append(f"💾 <b>Size</b>     {format_bytes(current)} / {format_bytes(total)}")
-    elif current > 0:
-        body.append(f"💾 <b>Done</b>     {format_bytes(current)}")
-    if speed > 0:
-        body.append(f"⚡ <b>Speed</b>   {format_bytes(speed)}/s")
-        if total > current:
-            body.append(f"⏱ <b>ETA</b>       {format_time((total - current) / speed)}")
-    body.append(f"🕒 <b>Elapsed</b>  {format_time(time.time() - (task.started or task.created))}")
+        lines.append(f"┃{bar_cells(percent, 14)} {percent:.2f}%")
+        lines.append(f"┃Processed: {format_bytes(current)} of {format_bytes(total)}")
+        eta = format_eta((total - current) / speed) if speed > 0 and total > current else "0s"
+        lines.append(f"┃Status: {status} | ETA: {eta}")
+        lines.append(f"┃Speed: {format_speed(speed)} | Elapsed: {elapsed}")
+    else:
+        if current > 0:
+            lines.append(f"┃Processed: {format_bytes(current)}")
+        lines.append(f"┃Status: {status}" + (f" | Speed: {format_speed(speed)}" if speed > 0 else ""))
+        lines.append(f"┃{action}")
+        lines.append(f"┃Elapsed: {elapsed}")
     if note:
-        body.append(note)
-    lines.append("<blockquote>" + "\n".join(body) + "</blockquote>")
-    lines.append(f"<blockquote>{pipeline_line(task.state)}</blockquote>")
-    chips = f"  ·  🎞 {esc(task.chips)}" if task.chips else ""
-    lines.append(f"🆔 <code>#{task.task_id}</code>{chips}")
+        lines.append(f"┃{note}")
+    lines.append(f"└ /cancel_{task.token}")
+    lines.append("")
+    lines.append(stats_block(len(TASKS)))
     return "\n".join(lines)
 
 
 def _task_line(task: Task) -> str:
+    """Two compact lines for one running file inside the batch panel."""
     p = task.progress or {}
     total, current, speed = p.get("total", 0), p.get("current", 0), p.get("speed", 0.0)
-    head = f"{_ICONS.get(task.state, '⏳')} <b>{p.get('action') or task.state.title()}</b>  <code>{esc(shorten(task.name, 34))}</code>"
+    status = _STATUS.get(task.state, "Queued")
+    head = f"{_ICONS.get(task.state, '⏳')} <b>{esc(shorten(task.name, 38))}</b>"
     if total > 0:
         percent = min(100.0, current * 100.0 / total)
-        extra = f"<code>{bar(percent, 10)}</code> {percent:.0f}%"
+        extra = f"┃{bar_cells(percent, 10)} {percent:.1f}% · {status}"
         if speed > 0:
-            extra += f" · {format_bytes(speed)}/s"
+            extra += f" · {format_speed(speed)}"
             if total > current:
-                extra += f" · ETA {format_time((total - current) / speed)}"
+                extra += f" · ETA {format_eta((total - current) / speed)}"
         return head + "\n" + extra
-    return head
+    return head + f"\n┃{status}" + (f" · {esc(p['action'])}" if p.get("action") else "")
 
 
 def batch_text(batch) -> str:
@@ -141,25 +168,28 @@ def batch_text(batch) -> str:
     done, failed, cancelled = batch.count("done"), batch.count("failed"), batch.count("cancelled")
     finished = done + failed + cancelled
     percent = finished * 100.0 / total if total else 100.0
-    stats = f"✅ {done} done"
+    running = batch.running()
+    stats = f"✅ {done} done   🏃 {len(running)} running   ⏳ {batch.waiting()} waiting"
     if failed:
         stats += f"   ❌ {failed} failed"
     if cancelled:
         stats += f"   🛑 {cancelled} cancelled"
-    stats += f"   ⏳ {batch.waiting()} waiting"
     lines = [
         f"📦 <b>Batch #{batch.batch_id}</b>  ·  {total} files",
-        f"<code>{bar(percent, 14)}</code>  <b>{percent:.0f}%</b>  ({finished}/{total})",
-        f"<blockquote>{stats}</blockquote>",
+        f"┃{bar_cells(percent, 14)} {percent:.1f}%  ({finished}/{total})",
+        f"┃{stats}",
+        "",
     ]
-    running = batch.running()
-    for task in running[:3]:
+    for task in running[:8]:
         lines.append(_task_line(task))
-    if len(running) > 3:
-        lines.append(f"<i>... and {len(running) - 3} more running</i>")
+    if len(running) > 8:
+        lines.append(f"<i>... and {len(running) - 8} more running</i>")
     if not running:
-        lines.append("<i>Starting the next file...</i>")
-    lines.append(f"🕒 {format_time(time.time() - batch.created)}")
+        lines.append("<i>Starting the next files...</i>")
+    lines.append(f"\n┃Elapsed: {format_eta(time.time() - batch.created)}")
+    lines.append(f"└ /cancel_b{batch.token}")
+    lines.append("")
+    lines.append(stats_block(len(TASKS)))
     return "\n".join(lines)
 
 
@@ -232,6 +262,24 @@ async def report(task: Task, action: str, current=0, total=0, speed=0.0, force: 
         await edit_status(task, progress_text(task, action, current, total, speed), force=force)
 
 
+async def refresh_task(task: Task) -> None:
+    """The REFRESH button: redraw the panel of a file (or of its batch) right now."""
+    if task.batch is not None:
+        await edit_batch(task.batch, force=True)
+        return
+    progress = task.progress or {}
+    if task.state == "queued":
+        text = queued_text(task, queue_position(task))
+    else:
+        text = progress_text(task, progress.get("action", ""), progress.get("current", 0),
+                             progress.get("total", 0), progress.get("speed", 0.0))
+    await edit_status(task, text, force=True)
+
+
+async def refresh_batch(batch) -> None:
+    await edit_batch(batch, force=True)
+
+
 async def set_state(task: Task, state: str, action: str) -> None:
     task.state = state
     await report(task, action, force=True)
@@ -245,7 +293,7 @@ async def wait_my_turn(task: Task) -> None:
     in sequence order, so every earlier file already runs or has ended.
     """
     batch = task.batch
-    if batch is None:
+    if batch is None or not task.ordered_upload:   # default "fast": every file uploads as soon as it is ready
         return
     announced = False
     while True:
@@ -294,6 +342,42 @@ BATCHES_DONE: list = []  # finished batches (kept only so main.py can drop them 
 # =========================================================================== #
 def is_url(text: str) -> bool:
     return bool(re.match(r"(?i)^(https?|ftp)://\S+$", text.strip()))
+
+
+def parse_links(text: str) -> list:
+    """Every link of a message -> ``[(url, custom_name_or_None), ...]`` (order kept, duplicates dropped).
+
+    * one link per line:           ``https://site/a.mkv``
+    * with a name after a ``|``:   ``https://site/a.mkv | My New Name``
+    * several links on one line separated by spaces also work (a name is only possible with a single link per line).
+    """
+    found, seen = [], set()
+    for line in (text or "").replace("\r", "\n").split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        link_part, _, name = line.partition("|")
+        urls = [u for u in link_part.split() if is_url(u)]
+        name = name.strip() or None
+        for number, url in enumerate(urls):
+            if url in seen:
+                continue
+            seen.add(url)
+            found.append((url, name if len(urls) == 1 and number == 0 else None))
+    return found
+
+
+def only_links(text: str) -> bool:
+    """True when the message consists of nothing but links (so it can be leeched without ``/l``)."""
+    lines = [ln.strip() for ln in (text or "").replace("\r", "\n").split("\n") if ln.strip()]
+    if not lines:
+        return False
+    for line in lines:
+        link_part, _, _ = line.partition("|")
+        words = link_part.split()
+        if not words or not all(is_url(w) for w in words):
+            return False
+    return True
 
 
 def _name_from_headers(headers) -> str:
@@ -361,26 +445,43 @@ def parse_aria_line(line: str):
     return _to_bytes(done, done_u), _to_bytes(total, total_u), _to_bytes(speed, speed_u)
 
 
-async def download_from_url(task: Task, url: str, dest: Path, size_hint: int = 0) -> Path:
-    parsed = urlparse(url)
-    if "pixeldrain" in parsed.netloc.lower():
-        url = f"https://pixeldrain.com/api/file/{parsed.path.rstrip('/').split('/')[-1]}"
-    conns = str(config.ARIA2_CONNECTIONS)
+def aria2_command(url: str, dest: Path, connections: int, insecure: bool = False) -> list:
+    """The aria2c command line. Tuned for speed: 16 parallel connections per file, small split size (so even a
+    modest file is cut into 16 parts), a big write cache, HTTP pipelining and adaptive mirror selection."""
+    conns = str(max(1, int(connections)))
     cmd = [
         "aria2c", f"--dir={dest.parent}", f"--out={dest.name}", "--summary-interval=1",
         "--console-log-level=warn", "--download-result=hide", "--allow-overwrite=true",
         "--auto-file-renaming=false", "--file-allocation=none", f"--max-connection-per-server={conns}",
-        f"--split={conns}", "--min-split-size=1M", "--max-tries=3", "--retry-wait=3",
-        "--connect-timeout=20", "--timeout=60", f"--user-agent={USER_AGENT}", url,
+        f"--split={conns}", "--min-split-size=1M", "--continue=true", "--max-tries=5", "--retry-wait=2",
+        "--max-resume-failure-tries=5", "--connect-timeout=15", "--timeout=60", "--lowest-speed-limit=0",
+        "--uri-selector=adaptive", "--enable-http-pipelining=true", "--enable-http-keep-alive=true",
+        "--async-dns=false", "--no-conf=true", f"--disk-cache={config.ARIA2_DISK_CACHE}", "--enable-mmap=true",
+        f"--user-agent={USER_AGENT}",
     ]
+    if insecure:  # last resort only: some file hosts have a broken certificate chain
+        cmd.append("--check-certificate=false")
+    cmd.append(url)
+    return cmd
+
+
+def connection_plan(maximum: int) -> list:
+    """16 -> 8 -> 4 -> 1: some servers refuse many parallel connections; the next try uses fewer and RESUMES."""
+    steps = []
+    for value in (maximum, 8, 4, 1):
+        value = min(value, maximum)
+        if value >= 1 and value not in steps:
+            steps.append(value)
+    return steps
+
+
+async def _run_aria2(task: Task, cmd: list, size_hint: int, dest: Path):
+    """Run one aria2 attempt. Returns ``(return_code, last_lines)``."""
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-        )
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     except FileNotFoundError:
         raise UserError("aria2c is not installed on this server.")
     task.proc = proc
-    started = time.time()
     tail = deque(maxlen=5)
     try:
         while True:
@@ -404,12 +505,33 @@ async def download_from_url(task: Task, url: str, dest: Path, size_hint: int = 0
         task.proc = None
         if proc.returncode is None:
             proc.kill()
-    task.check()
-    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
-        reason = " | ".join(tail)[-300:] or f"aria2 exit code {proc.returncode}"
-        raise UserError(f"Download failed - the link may be expired or blocked.\n{reason}")
-    log.info("Downloaded %s in %s", dest.name, format_time(time.time() - started))
-    return dest
+    return proc.returncode, tail
+
+
+async def download_from_url(task: Task, url: str, dest: Path, size_hint: int = 0) -> Path:
+    """Leech a direct link with aria2 at full speed. Fewer connections are tried automatically when a server
+    refuses 16, and an interrupted download resumes where it stopped."""
+    parsed = urlparse(url)
+    if "pixeldrain" in parsed.netloc.lower():
+        url = f"https://pixeldrain.com/api/file/{parsed.path.rstrip('/').split('/')[-1]}"
+    started = time.time()
+    steps = connection_plan(config.ARIA2_CONNECTIONS)
+    last_reason = ""
+    for attempt, conns in enumerate(steps):
+        last = attempt == len(steps) - 1
+        cmd = aria2_command(url, dest, conns, insecure=last and len(steps) > 1)
+        code, tail = await _run_aria2(task, cmd, size_hint, dest)
+        task.check()
+        if code == 0 and dest.exists() and dest.stat().st_size > 0:
+            took = time.time() - started
+            log.info("Downloaded %s in %s with %s connection(s)", dest.name, format_time(took), conns)
+            return dest
+        last_reason = " | ".join(tail)[-300:] or f"aria2 exit code {code}"
+        log.warning("aria2 attempt %s/%s (%s connections) failed: %s", attempt + 1, len(steps), conns, last_reason)
+        if not last:
+            await report(task, f"Server is slow or refuses {conns} connections - retrying with fewer", force=True)
+            await asyncio.sleep(1)
+    raise UserError(f"Download failed - the link may be expired or blocked.\n{last_reason}")
 
 
 # =========================================================================== #
@@ -449,7 +571,9 @@ async def probe(path: Path):
         kind = s.get("codec_type")
         attached = bool((s.get("disposition") or {}).get("attached_pic"))
         streams.append({"index": s.get("index"), "type": kind, "lang": (tags.get("language") or "").lower(),
-                        "tags": tags, "attached": attached})
+                        "tags": tags, "attached": attached, "codec": (s.get("codec_name") or "").lower(),
+                        "channels": int(s.get("channels") or 0), "bitrate": int(s.get("bit_rate") or 0),
+                        "sample_rate": int(s.get("sample_rate") or 0)})
         if kind == "video" and not has_video and not attached:
             has_video, width, height = True, int(s.get("width") or 0), int(s.get("height") or 0)
     try:
@@ -553,6 +677,28 @@ def _wipe_args(mapped: list, settings: dict) -> list:
     return args + ["-fflags", "+bitexact"]  # no ffmpeg version string in the encoder tag
 
 
+# Audio codecs an MP4 / MOV container can store as they are (stream copy = identical quality).
+_MP4_AUDIO_OK = {"aac", "mp3", "mp2", "ac3", "eac3", "alac", "flac", "opus"}
+
+
+def hq_aac_bitrate(channels: int) -> int:
+    """Bitrate for an unavoidable AAC conversion: stereo 320k, 5.1 -> 576k, 7.1 -> 640k (AAC maximum for the native encoder)."""
+    return min(640_000, max(320_000, 96_000 * max(1, int(channels or 2))))
+
+
+def _aac_args(chosen: list) -> tuple:
+    """ffmpeg options that convert ONLY the audio tracks MP4 can not store (everything else stays a bit-exact copy)
+    to high-quality AAC with the SAME channel count / sample rate. Returns ``(args, converted_tracks)``."""
+    args, converted = [], []
+    for out_no, stream in enumerate(chosen):
+        if stream.get("codec") in _MP4_AUDIO_OK:
+            continue
+        rate = hq_aac_bitrate(stream.get("channels") or 2)
+        args += [f"-c:a:{out_no}", "aac", f"-b:a:{out_no}", str(rate)]
+        converted.append((out_no + 1, (stream.get("codec") or "unknown").upper(), rate // 1000, stream.get("channels") or 2))
+    return args, converted
+
+
 async def process_media(task: Task, src: Path, dst: Path, info: dict, settings: dict, meta: dict) -> bool:
     """Remux ``src`` -> ``dst`` (stream copy) applying audio/subtitle filters and metadata.
 
@@ -582,7 +728,7 @@ async def process_media(task: Task, src: Path, dst: Path, info: dict, settings: 
 
     plans = [(True, False)] if wants_subs else []     # (with_subs, audio_to_aac)
     plans.append((False, False))
-    if is_mp4 and audio:
+    if is_mp4 and _aac_args(chosen)[0]:   # a lossy fallback is only tried when some track really needs it
         plans.append((False, True))
 
     for with_subs, to_aac in plans:
@@ -598,16 +744,20 @@ async def process_media(task: Task, src: Path, dst: Path, info: dict, settings: 
         if wipe:
             cmd += _wipe_args(mapped, settings)
         cmd += metadata + ["-c", "copy"]
+        converted = []
         if to_aac:
-            cmd += ["-c:a", "aac", "-b:a", "192k"]
+            aac_args, converted = _aac_args(chosen)
+            cmd += aac_args
         if with_subs and is_mp4:
             cmd += ["-c:s", "mov_text"]
         cmd.append(dst)
         code, _, err = await run_cmd(*cmd, task=task)
         task.check()
         if code == 0 and dst.exists() and dst.stat().st_size > 0:
-            if to_aac:
-                task.notes.append("Audio was converted to AAC because the original codec can not be stored in MP4.")
+            for number, codec, kbps, channels in converted:
+                task.notes.append(
+                    f"Audio track {number} ({codec}) can not be stored in MP4, so it was converted to high-quality AAC "
+                    f"({kbps} kbps, {channels} channels). Use .mkv as the file extension to keep it 100% lossless.")
             return True
         log.warning("ffmpeg failed (subs=%s, aac=%s): %s", with_subs, to_aac, err.decode(errors="ignore")[-300:])
         dst.unlink(missing_ok=True)
